@@ -4,7 +4,8 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Interactive BOM for KiCAD</title>
+  <meta name="generator" content="AltiBOM - updated and maintained by AXJOXA">
+  <title>AltiBOM</title>
   <style type="text/css">
 ///CSS///
 ///USERCSS///
@@ -77,6 +78,7 @@
           </tr>
         </tbody>
       </table>
+      <div class="altibom-credit">AltiBOM &middot; updated and maintained by AXJOXA</div>
     </div>
     <div id="bomcontrols">
       <div class="hideonprint menu">
@@ -125,6 +127,10 @@
             DNP outlined
           </label>
           <label class="menu-label">
+            <input id="dnpCrossCheckbox" type="checkbox" checked onchange="dnpCross(this.checked)">
+            Cross out not mounted (DNP) parts on the board
+          </label>
+          <label class="menu-label">
             <input id="highlightRowOnClickCheckbox" type="checkbox" checked onchange="setHighlightRowOnClick(this.checked)">
             Highlight row on click
           </label>
@@ -171,7 +177,9 @@
           </label>
           <label class="menu-label">
             <span class="shameless-plug">
-              <span>Created using</span>
+              <span class="altibom-credit-menu">AltiBOM &ndash; updated and maintained by AXJOXA</span>
+              <br>
+              <span>Based on</span>
               <a id="github-link" target="blank" href="https://github.com/openscopeproject/InteractiveHtmlBom">InteractiveHtmlBom</a>
               <a target="blank" title="Mouse and keyboard help" href="https://github.com/openscopeproject/InteractiveHtmlBom/wiki/Usage#bom-page-mouse-actions" style="text-decoration: none;"><label class="help-link">?</label></a>
             </span>
@@ -286,7 +294,17 @@
               <button class="savebtn" onclick="saveBomTable('txt')">txt</button>
             </div>
           </div>
+          <div class="menu-label">
+            <span style="margin-left: 5px;">Assembly notes</span>
+            <div class="flexbox">
+              <button class="savebtn" onclick="exportNotes()">Export txt</button>
+            </div>
+          </div>
         </div>
+      </div>
+      <div class="hideonprint menu">
+        <button id="notesbtn" class="notesbtn" onclick="showGlobalNotes()"
+                title="General assembly notes"></button>
       </div>
     </div>
   </div>
@@ -318,6 +336,9 @@
     <div id="canvasdiv" class="split split-horizontal">
       <div id="frontcanvas" class="split" touch-action="none" style="overflow: hidden">
         <div style="position: relative; width: 100%; height: 100%;">
+          <button class="fitbtn hideonprint" title="Zoom to fit (or right click the board)"
+                  onpointerdown="event.stopPropagation()" onpointerup="event.stopPropagation()"
+                  onclick="zoomToFit('F')"></button>
           <canvas id="F_bg" style="position: absolute; left: 0; top: 0; z-index: 0;"></canvas>
           <canvas id="F_fab" style="position: absolute; left: 0; top: 0; z-index: 1;"></canvas>
           <canvas id="F_slk" style="position: absolute; left: 0; top: 0; z-index: 2;"></canvas>
@@ -326,12 +347,29 @@
       </div>
       <div id="backcanvas" class="split" touch-action="none" style="overflow: hidden">
         <div style="position: relative; width: 100%; height: 100%;">
+          <button class="fitbtn hideonprint" title="Zoom to fit (or right click the board)"
+                  onpointerdown="event.stopPropagation()" onpointerup="event.stopPropagation()"
+                  onclick="zoomToFit('B')"></button>
           <canvas id="B_bg" style="position: absolute; left: 0; top: 0; z-index: 0;"></canvas>
           <canvas id="B_fab" style="position: absolute; left: 0; top: 0; z-index: 1;"></canvas>
           <canvas id="B_slk" style="position: absolute; left: 0; top: 0; z-index: 2;"></canvas>
           <canvas id="B_hl" style="position: absolute; left: 0; top: 0; z-index: 3;"></canvas>
         </div>
       </div>
+    </div>
+  </div>
+  <div id="globalnotes" class="globalnotes hideonprint" style="display: none">
+    <div id="globalnotes-header" class="globalnotes-header">
+      <span>General assembly notes</span>
+      <button class="savebtn" onclick="exportNotes()"
+              title="Save general and component notes as a text file">Export</button>
+      <button class="globalnotes-close" onclick="showGlobalNotes(false)" title="Close">&times;</button>
+    </div>
+    <textarea id="globalNotesText" class="globalnotes-text"
+              placeholder="Notes about the whole board: assembly order, issues found, things to change in the next revision..."
+              oninput="setGlobalNotes(this.value)"></textarea>
+    <div class="globalnotes-footer">
+      Saved in this browser. Per component notes are in the Notes column of the BOM.
     </div>
   </div>
 </div>

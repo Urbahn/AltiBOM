@@ -1,7 +1,7 @@
 object MainFrm: TMainFrm
   Left = 0
   Top = 0
-  Caption = 'InteractiveHTMLBOM4Altium'
+  Caption = 'AltiBOM'
   ClientHeight = 416
   ClientWidth = 426
   Color = clBtnFace
@@ -100,6 +100,23 @@ object MainFrm: TMainFrm
       Caption = 'Cancel'
       TabOrder = 1
       OnClick = CancelBtnClick
+    end
+    object OpenOutputChk: TCheckBox
+      Left = 16
+      Top = 12
+      Width = 180
+      Height = 17
+      Caption = 'Open output when done'
+      TabOrder = 2
+    end
+    object StatusLbl: TLabel
+      Left = 16
+      Top = 14
+      Width = 200
+      Height = 13
+      AutoSize = False
+      Caption = ''
+      Visible = False
     end
   end
   object DarkModeChk: TCheckBox

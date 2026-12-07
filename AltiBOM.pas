@@ -6,6 +6,7 @@ const
   epRunGUI = 'epRunGUI';
 
   SCannotCreateDir = 'Unable to create the folder ''%s''';
+  DegToRadFactor = 0.0174532925199433; // Pi / 180
 
 var
   CurrWorkSpace: IWorkSpace; // An Interface handle to the current workspace
@@ -36,8 +37,20 @@ var
   Nets: TStringList;
   EntryPoint: String;
   BaseFullDir: String;
+  OpenOutput: Boolean; // Open the generated file when done
+  DNPCount: Integer; // Number of not fitted (DNP) components found
+  OutlineEdges: String; // Board outline and cutouts as ibom edges (JSON)
+  OutlinePoints: String; // Points of the contour being parsed (JSON)
+  OutlineEdgeCount: Integer;
+  NotFittedDes: TStringList; // Physical designators of not fitted variations
+  NotFittedIds: TStringList; // Unique IDs of not fitted variations
+  NotFittedHit: TStringList; // '1' when the variation was found on the PCB
+  NotFittedError: String; // Set when the variation list could not be read
+  DebugLines: TStringList; // PCB components, for the debug file
 
 procedure SetupProjectVariant(Dummy: Integer); forward;
+function UnmatchedNotFittedCount(Dummy: Integer): Integer; forward;
+procedure WriteDebugFile(Filename: String); forward;
 function GetBoard(Dummy: Integer): IPCB_Board; forward;
 function GenerateNativeConfig(Dummy: Integer): String; forward;
 function GenerateAltiumConfig(Dummy: Integer): String; forward;
@@ -94,6 +107,85 @@ begin
     Exit;
 
   Result := BaseFullDir + '\' + FF;
+end;
+
+{
+  SetStatus shows what the script is doing in the dialog, so the user knows
+  it is busy. Only when run from the GUI.
+}
+procedure SetStatus(Text: String);
+begin
+  if EntryPoint <> epRunGUI then
+    Exit;
+  try
+    OpenOutputChk.Visible := False;
+    StatusLbl.Visible := True;
+    StatusLbl.Caption := Text;
+    StatusLbl.Update;
+    MainFrm.Update;
+  except
+    EntryPoint := EntryPoint;
+  end;
+end;
+
+procedure SetBusyCursor(Busy: Boolean);
+begin
+  try
+    if Busy then
+      Screen.Cursor := crHourGlass
+    else
+      Screen.Cursor := crDefault;
+  except
+    Busy := Busy;
+  end;
+end;
+
+{
+  ReportOutputFile tells the user where the output was saved. Only when the
+  script is run from the GUI; OutJob shows its own result.
+}
+procedure ReportOutputFile(Filename: String);
+var
+  VariantText: String;
+  DebugText: String;
+begin
+  if OpenOutput then
+  begin
+    try
+      // Opens the file with its default program (the browser for .html)
+      RunApplication('explorer.exe "' + ExpandFileName(Filename) + '"');
+    except
+      ShowMessage('Could not open ' + ExpandFileName(Filename));
+    end;
+  end;
+
+  if EntryPoint = epRunGUI then
+  begin
+    if ProjectVariant = nil then
+      VariantText := 'none (no variant selected in the Projects panel)'
+    else
+      VariantText := ProjectVariant.DM_Description;
+    DebugText := '';
+    if (NotFittedIds <> nil) and ((UnmatchedNotFittedCount(0) > 0) or
+      (NotFittedError <> '')) then
+    begin
+      WriteDebugFile(ChangeFileExt(ExpandFileName(Filename),
+        '.altibom-debug.txt'));
+      DebugText := #13#10 + #13#10 + IntToStr(UnmatchedNotFittedCount(0)) +
+        ' not fitted variant entries were not found on the PCB. Details in:' +
+        #13#10 + ChangeFileExt(ExpandFileName(Filename), '.altibom-debug.txt');
+      if NotFittedError <> '' then
+        DebugText := DebugText + #13#10 + NotFittedError;
+    end;
+    if NotFittedIds <> nil then
+      VariantText := VariantText + #13#10 + 'Not fitted entries in variant: ' +
+        IntToStr(NotFittedIds.Count);
+    ShowMessage('AltiBOM output saved to:' + #13#10 +
+      ExpandFileName(Filename) + #13#10 + #13#10 +
+      'Variant: ' + VariantText + #13#10 +
+      'Not fitted (DNP) components found on the PCB: ' + IntToStr(DNPCount) +
+      DebugText);
+  end;
 end;
 
 // TODO: Crash in Release Manager
@@ -449,8 +541,25 @@ end;
   current variation (and don't have a DNP directive) are included in the
   output.
 }
-Function ComponentIsFittedInCurrentVariant(ComponentId, Designator: TString;
-  _ProjectVariant: IProjectVariant): Boolean;
+{
+  FindComponentVariation looks the component up in the variant, first by its
+  (logical) source designator, then by its physical designator on the PCB.
+}
+Function FindComponentVariation(_ProjectVariant: IProjectVariant;
+  Designator, PhysicalDesignator: TString): IComponentVariation;
+begin
+  Result := nil;
+  if _ProjectVariant = nil then
+    Exit;
+  Result := _ProjectVariant.DM_FindComponentVariationByDesignator(Designator);
+  if (Result = nil) and (PhysicalDesignator <> '') and
+    (PhysicalDesignator <> Designator) then
+    Result := _ProjectVariant.DM_FindComponentVariationByDesignator
+      (PhysicalDesignator);
+end;
+
+Function ComponentIsFittedInCurrentVariant(ComponentId, Designator,
+  PhysicalDesignator: TString; _ProjectVariant: IProjectVariant): Boolean;
 var
   // Designator: IPart;
   ComponentVariation: IComponentVariation;
@@ -473,8 +582,8 @@ begin
 
   if _ProjectVariant <> nil then
   begin
-    ComponentVariation := _ProjectVariant.DM_FindComponentVariationByDesignator
-      (Designator);
+    ComponentVariation := FindComponentVariation(_ProjectVariant, Designator,
+      PhysicalDesignator);
     if ComponentVariation <> nil then
     begin
       if ComponentId <> ComponentVariation.DM_UniqueId + '@' + _ProjectVariant.DM_Description
@@ -510,6 +619,166 @@ begin
       end;
     end;
   end;
+end;
+
+{
+  ComponentIsNotFittedInCurrentVariant returns True for components that the
+  current project variant marks as "Not Fitted" (DNP). Such components are
+  still exported to the HTML/JS output, flagged as DNP, so that they can be
+  listed in a separate "not mounted" group of the BOM.
+  Components that belong to another variant are never reported here.
+}
+{
+  CollectNotFitted reads every "Not Fitted" variation of the variant. This
+  catches parts set to not fitted on a compiled sheet (sheet symbol instance),
+  where the variation is stored by unique ID path rather than designator.
+}
+procedure CollectNotFitted(_ProjectVariant: IProjectVariant);
+var
+  i: Integer;
+  Variation: IComponentVariation;
+begin
+  NotFittedDes := TStringList.Create;
+  NotFittedIds := TStringList.Create;
+  NotFittedHit := TStringList.Create;
+  NotFittedError := '';
+  if _ProjectVariant = nil then
+    Exit;
+  try
+    for i := 0 to _ProjectVariant.DM_VariationCount - 1 do
+    begin
+      Variation := _ProjectVariant.DM_Variations(i);
+      if Variation.DM_VariationKind = eVariation_NotFitted then
+      begin
+        NotFittedDes.Add(Variation.DM_PhysicalDesignator);
+        NotFittedIds.Add(Variation.DM_UniqueId);
+        NotFittedHit.Add('0');
+      end;
+    end;
+  except
+    NotFittedError := 'Could not read the variant''s variation list';
+  end;
+end;
+
+function NormalizeUniqueId(Id: String): String;
+begin
+  Result := Id;
+  if pos('@', Result) > 0 then
+    Result := Copy(Result, 1, pos('@', Result) - 1);
+  Result := UpperCase(Trim(Result));
+  if (Result <> '') and (Result[1] <> '\') then
+    Result := '\' + Result;
+end;
+
+function EndsWithText(Text, Suffix: String): Boolean;
+begin
+  Result := (Length(Suffix) > 0) and (Length(Text) >= Length(Suffix)) and
+    (Copy(Text, Length(Text) - Length(Suffix) + 1, Length(Suffix)) = Suffix);
+end;
+
+{
+  UniqueIdsMatch compares two unique ID paths, e.g. '\SHEETSYM\COMPID' and
+  '\COMPID'. They match when equal, or when one is the tail of the other.
+}
+function UniqueIdsMatch(A, B: String): Boolean;
+begin
+  A := NormalizeUniqueId(A);
+  B := NormalizeUniqueId(B);
+  Result := False;
+  if (A = '') or (B = '') then
+    Exit;
+  Result := (A = B) or EndsWithText(A, B) or EndsWithText(B, A);
+end;
+
+function ComponentIsInNotFittedList(ComponentId, PhysicalDesignator: TString;
+  _ProjectVariant: IProjectVariant): Boolean;
+var
+  i: Integer;
+begin
+  Result := False;
+  if (_ProjectVariant = nil) or (NotFittedIds = nil) then
+    Exit;
+
+  // Alternate parts of another variant are never ours
+  if (pos('@', ComponentId) <> 0) and
+    not EndsWithText(ComponentId, '@' + _ProjectVariant.DM_Description) then
+    Exit;
+
+  for i := 0 to NotFittedIds.Count - 1 do
+  begin
+    if UniqueIdsMatch(ComponentId, NotFittedIds[i]) or
+      ((PhysicalDesignator <> '') and
+      (CompareText(PhysicalDesignator, NotFittedDes[i]) = 0)) then
+    begin
+      NotFittedHit.Strings[i] := '1';
+      Result := True;
+    end;
+  end;
+end;
+
+{
+  WriteDebugFile is written when some not fitted variations were not found
+  on the PCB, so the cause can be tracked down.
+}
+procedure WriteDebugFile(Filename: String);
+var
+  sl: TStringList;
+  i: Integer;
+begin
+  sl := TStringList.Create;
+  sl.Add('AltiBOM debug - not fitted parts that were not found on the PCB');
+  if ProjectVariant <> nil then
+    sl.Add('Variant: ' + ProjectVariant.DM_Description);
+  if NotFittedError <> '' then
+    sl.Add('Error: ' + NotFittedError);
+  sl.Add('');
+  sl.Add('Variant entries (Not Fitted): designator | unique id | found');
+  for i := 0 to NotFittedIds.Count - 1 do
+    sl.Add(NotFittedDes[i] + ' | ' + NotFittedIds[i] + ' | ' + NotFittedHit[i]);
+  sl.Add('');
+  sl.Add('PCB components: name | source designator | source unique id | dnp');
+  for i := 0 to DebugLines.Count - 1 do
+    sl.Add(DebugLines[i]);
+  sl.SaveToFile(Filename);
+  sl.Free;
+end;
+
+function UnmatchedNotFittedCount(Dummy: Integer): Integer;
+var
+  i: Integer;
+begin
+  Result := 0;
+  if NotFittedHit = nil then
+    Exit;
+  for i := 0 to NotFittedHit.Count - 1 do
+    if NotFittedHit[i] <> '1' then
+      Inc(Result);
+end;
+
+Function ComponentIsNotFittedInCurrentVariant(ComponentId, Designator,
+  PhysicalDesignator: TString; _ProjectVariant: IProjectVariant): Boolean;
+var
+  ComponentVariation: IComponentVariation;
+begin
+  Result := False;
+  if _ProjectVariant = nil then
+    Exit;
+
+  ComponentVariation := FindComponentVariation(_ProjectVariant, Designator,
+    PhysicalDesignator);
+  if ComponentVariation = nil then
+    Exit;
+
+  if ComponentVariation.DM_VariationKind <> eVariation_NotFitted then
+    Exit;
+
+  // Skip components that are part of another variant
+  if (pos('@', ComponentId) <> 0) and
+    (ComponentId <> ComponentVariation.DM_UniqueId + '@' +
+    _ProjectVariant.DM_Description) then
+    Exit;
+
+  Result := True;
 end;
 
 function GetComponentParameters(comp: IPCB_Component): TStringList;
@@ -734,7 +1003,8 @@ begin
 end;
 
 function ParseComponentGeneric(Board: IPCB_Board; Component: TObject;
-  SelectedFields, SelectedGroupParameters: TStringList; NoBOM: Boolean): String;
+  SelectedFields, SelectedGroupParameters: TStringList; NoBOM: Boolean;
+  DNP: Boolean): String;
 var
   PnPout: TStringList;
   Iterator: IPCB_BoardIterator;
@@ -793,6 +1063,9 @@ begin
 
   PnPout.Add('{');
   PnPout.Add('"attr":' + JSONStrToStr('') + ',');
+  // Only written for DNP components, keeps the generic JSON output unchanged
+  if DNP then
+    PnPout.Add('"dnp":' + JSONBoolToStr(True) + ',');
   PnPout.Add('"footprint":' + JSONStrToStr(Component.Pattern) + ',');
   PnPout.Add('"layer":' + JSONStrToStr(Layer) + ',');
   PnPout.Add('"ref":' + JSONStrToStr(Component.SourceDesignator) + ',');
@@ -1529,7 +1802,163 @@ begin
   end;
 end;
 
-function PickAndPlaceOutputGeneric(Dummy: Boolean): String;
+{
+  IncludeDNP: when True, components that are "Not Fitted" in the current
+  variant are exported too (flagged with "dnp": true). Used for the HTML and
+  JS outputs; the generic JSON output keeps leaving them out.
+}
+{ ..................................................................................................................... }
+{ .                                          Board Outline and Cutouts                                                . }
+{ ..................................................................................................................... }
+
+procedure AddOutlinePoint(Board: IPCB_Board; X, Y: Double);
+begin
+  if OutlinePoints <> '' then
+    OutlinePoints := OutlinePoints + ',';
+  OutlinePoints := OutlinePoints + '[' +
+    JSONFloatToStr(CoordToMMs(X - Board.XOrigin)) + ',' +
+    JSONFloatToStr(-CoordToMMs(Y - Board.YOrigin)) + ']';
+end;
+
+procedure AddOutlineEdge(Edge: String);
+begin
+  if OutlineEdgeCount > 0 then
+    OutlineEdges := OutlineEdges + ', ';
+  OutlineEdges := OutlineEdges + Edge;
+  Inc(OutlineEdgeCount);
+end;
+
+{
+  AddContourSegment adds one segment of a board outline or cutout contour:
+  an edge for the drawing and the points for the filled board shape.
+  NextX/NextY is the start of the next segment (the end of this one).
+}
+procedure AddContourSegment(Board: IPCB_Board; Seg: TPolySegment;
+  NextX, NextY: Double);
+var
+  A1, A2, A, Step, D1, D2: Double;
+  N, k: Integer;
+  Reverse: Boolean;
+begin
+  AddOutlinePoint(Board, Seg.vx, Seg.vy);
+
+  if Seg.Kind = ePolySegmentArc then
+  begin
+    AddOutlineEdge('{"type":"arc","width":0.2,' +
+      '"start":[' + JSONFloatToStr(CoordToMMs(Seg.cx - Board.XOrigin)) + ',' +
+      JSONFloatToStr(-CoordToMMs(Seg.cy - Board.YOrigin)) + '],' +
+      '"radius":' + JSONFloatToStr(CoordToMMs(Seg.Radius)) + ',' +
+      '"startangle":' + JSONFloatToStr(-Seg.Angle2) + ',' +
+      '"endangle":' + JSONFloatToStr(-Seg.Angle1) + '}');
+
+    // Points along the arc, in the direction the contour is walked
+    A1 := Seg.Angle1;
+    A2 := Seg.Angle2;
+    if A2 <= A1 then
+      A2 := A2 + 360;
+    N := Round((A2 - A1) / 10);
+    if N < 4 then
+      N := 4;
+    Step := (A2 - A1) / N;
+    D1 := Sqr(Seg.cx + Seg.Radius * Cos(A1 * DegToRadFactor) - Seg.vx) +
+      Sqr(Seg.cy + Seg.Radius * Sin(A1 * DegToRadFactor) - Seg.vy);
+    D2 := Sqr(Seg.cx + Seg.Radius * Cos(A2 * DegToRadFactor) - Seg.vx) +
+      Sqr(Seg.cy + Seg.Radius * Sin(A2 * DegToRadFactor) - Seg.vy);
+    Reverse := D2 < D1;
+    for k := 0 to N do
+    begin
+      if Reverse then
+        A := A2 - k * Step
+      else
+        A := A1 + k * Step;
+      AddOutlinePoint(Board, Seg.cx + Seg.Radius * Cos(A * DegToRadFactor),
+        Seg.cy + Seg.Radius * Sin(A * DegToRadFactor));
+    end;
+  end
+  else
+  begin
+    AddOutlineEdge('{"type":"segment","width":0.2,' +
+      '"start":[' + JSONFloatToStr(CoordToMMs(Seg.vx - Board.XOrigin)) + ',' +
+      JSONFloatToStr(-CoordToMMs(Seg.vy - Board.YOrigin)) + '],' +
+      '"end":[' + JSONFloatToStr(CoordToMMs(NextX - Board.XOrigin)) + ',' +
+      JSONFloatToStr(-CoordToMMs(NextY - Board.YOrigin)) + ']}');
+  end;
+end;
+
+{
+  ParseBoardShape fills OutlineEdges with the board outline and all board
+  cutouts, and returns the board shape (outline and cutout point lists) as
+  JSON for the filled board drawing.
+}
+function ParseBoardShape(Board: IPCB_Board): String;
+var
+  Outline: IPCB_BoardOutline;
+  Iter: IPCB_BoardIterator;
+  Region: IPCB_Region;
+  i, j, Count: Integer;
+  OutlineJSON, CutoutsJSON: String;
+begin
+  OutlineEdges := '';
+  OutlineEdgeCount := 0;
+  OutlineJSON := '';
+  CutoutsJSON := '';
+
+  // Board outline
+  try
+    Outline := Board.BoardOutline;
+    Outline.Invalidate;
+    Outline.Rebuild;
+    Outline.Validate;
+    Count := Outline.PointCount;
+    OutlinePoints := '';
+    for i := 0 to Count - 1 do
+    begin
+      j := (i + 1) mod Count;
+      AddContourSegment(Board, Outline.Segments[i], Outline.Segments[j].vx,
+        Outline.Segments[j].vy);
+    end;
+    OutlineJSON := OutlinePoints;
+  except
+    OutlineJSON := '';
+  end;
+
+  // Board cutouts (regions of kind "Board Cutout")
+  try
+    Iter := Board.BoardIterator_Create;
+    Iter.AddFilter_ObjectSet(MkSet(eRegionObject));
+    Iter.AddFilter_IPCB_LayerSet(LayerSet.AllLayers);
+    Iter.AddFilter_Method(eProcessAll);
+    Region := Iter.FirstPCBObject;
+    while Region <> nil do
+    begin
+      if Region.Kind = eRegionKind_BoardCutout then
+      begin
+        Count := Region.ShapeSegmentCount;
+        OutlinePoints := '';
+        for i := 0 to Count - 1 do
+        begin
+          j := (i + 1) mod Count;
+          AddContourSegment(Board, Region.ShapeSegments[i],
+            Region.ShapeSegments[j].vx, Region.ShapeSegments[j].vy);
+        end;
+        if OutlinePoints <> '' then
+        begin
+          if CutoutsJSON <> '' then
+            CutoutsJSON := CutoutsJSON + ',';
+          CutoutsJSON := CutoutsJSON + '[' + OutlinePoints + ']';
+        end;
+      end;
+      Region := Iter.NextPCBObject;
+    end;
+    Board.BoardIterator_Destroy(Iter);
+  except
+    CutoutsJSON := '';
+  end;
+
+  Result := '{"outline":[' + OutlineJSON + '],"cutouts":[' + CutoutsJSON + ']}';
+end;
+
+function PickAndPlaceOutputGeneric(IncludeDNP: Boolean): String;
 var
   Board: IPCB_Board; // document board object
   Component: IPCB_Component; // component object
@@ -1551,6 +1980,8 @@ var
   Width, Height: String;
   CurrParm: IParameter;
   NoBOM: Boolean;
+  IsDNP: Boolean;
+  BoardShape: String;
   ccc: IComponent;
   Edges: String;
 
@@ -1605,6 +2036,9 @@ Begin
   end;
 
   StartTime := Now();
+  DNPCount := 0;
+  CollectNotFitted(ProjectVariant);
+  DebugLines := TStringList.Create;
 
   PopulateDynamicFields(Board);
 
@@ -1626,6 +2060,7 @@ Begin
   Count := 0;
   PnPout := TStringList.Create;
   Component := Iterator.FirstPCBObject;
+  SetStatus('Working, please wait... reading components');
 
   FlattenedDocument := GetFlatDoc(0);
 
@@ -1649,14 +2084,30 @@ Begin
       end;
     end;
 
+    // Components that are not fitted in the current variant (DNP)
+    IsDNP := False;
+    if IncludeDNP then
+    begin
+      IsDNP := ComponentIsNotFittedInCurrentVariant(Component.SourceUniqueId,
+        Component.SourceDesignator, Component.Name.Text, ProjectVariant);
+      // Also check the full list (catches parts set on a compiled sheet)
+      if ComponentIsInNotFittedList(Component.SourceUniqueId,
+        Component.Name.Text, ProjectVariant) then
+        IsDNP := True;
+    end;
+    DebugLines.Add(Component.Name.Text + ' | ' + Component.SourceDesignator +
+      ' | ' + Component.SourceUniqueId + ' | ' + BoolToStr(IsDNP, True));
+
     // Print Pick&Place data of SMD components to file
-    if ComponentIsFittedInCurrentVariant(Component.SourceUniqueId,
-      Component.SourceDesignator, ProjectVariant) then
+    if IsDNP or ComponentIsFittedInCurrentVariant(Component.SourceUniqueId,
+      Component.SourceDesignator, Component.Name.Text, ProjectVariant) then
       if (LayerFilterIndex = 0) or
         ((LayerFilterCb = 1) and (Component.Layer = eTopLayer)) or
         ((LayerFilterCb = 2) and (Component.Layer = eBottomLayer)) then
       Begin
         Inc(Count);
+        if IsDNP then
+          Inc(DNPCount);
         If (Count > 1) Then
         begin
           Components := Components + ','; // PnPout.Add(',');
@@ -1664,13 +2115,16 @@ Begin
         end;
 
         Components := Components + ParseComponentGeneric(Board, Component,
-          SelectedFields, SelectedGroupParameters, NoBOM);
+          SelectedFields, SelectedGroupParameters, NoBOM, IsDNP);
         Footprints := Footprints + ParseFootprintGeneric(Board,
           Component, NoBOM);
 
         // PnPout.Add(ParseComponent(Board, Component, SelectedFields, SelectedGroupParameters, NoBOM));
       end;
     Component := Iterator.NextPCBObject;
+    if (Count mod 25) = 0 then
+      SetStatus('Working, please wait... reading components (' +
+        IntToStr(Count) + ')');
   end;
   Board.BoardIterator_Destroy(Iterator);
 
@@ -1679,13 +2133,22 @@ Begin
 
   Edges := '';
 
+  // Board outline and board cutouts
+  SetStatus('Working, please wait... reading board outline');
+  BoardShape := ParseBoardShape(Board);
+  Edges := OutlineEdges;
+
   Count := 0;
+  if OutlineEdgeCount > 0 then
+    Count := -1; // Outline found, skip the keep-out fallback below
 
   Iter := Board.BoardIterator_Create;
   Iter.AddFilter_LayerSet(MkSet(eKeepOutLayer));
   Iter.AddFilter_ObjectSet(MkSet(eArcObject, eTrackObject));
   Iter.AddFilter_Method(eProcessAll);
   Prim := Iter.FirstPCBObject;
+  if Count < 0 then
+    Prim := nil;
   while (Prim <> nil) do
   begin
     Inc(Count);
@@ -1748,6 +2211,7 @@ Begin
 
   Count := 0;
 
+  SetStatus('Working, please wait... reading tracks and silkscreen');
   TracksF := '';
   TracksB := '';
   SilkscreenF := '';
@@ -1952,6 +2416,9 @@ Begin
   PnPout.Add('"pcbdata": {');
   PnPout.Add('"edges_bbox": {' + EdgesBBox + '},');
   PnPout.Add('"edges": [' + Edges + '],');
+  // Filled board shape, only used by the HTML page
+  if IncludeDNP then
+    PnPout.Add('"board_shape": ' + BoardShape + ',');
 
   PnPout.Add('"drawings": {');
 
@@ -2106,6 +2573,7 @@ begin
   s.Text := Data;
   s.SaveToFile(GetOutputFileNameWithExtension('.html'));
   s.Free;
+  ReportOutputFile(GetOutputFileNameWithExtension('.html'));
 end;
 
 function GenerateNativeConfig(Dummy: Integer): String;
@@ -2218,6 +2686,7 @@ begin
   s.Text := pcbdata;
   s.SaveToFile(GetOutputFileNameWithExtension('.js'));
   s.Free;
+  ReportOutputFile(GetOutputFileNameWithExtension('.js'));
 end;
 
 procedure DumpAsJSON(pcbdata: String);
@@ -2238,6 +2707,7 @@ begin
   s.Text := pcbdata;
   s.SaveToFile(GetOutputFileNameWithExtension('.json'));
   s.Free;
+  ReportOutputFile(GetOutputFileNameWithExtension('.json'));
 end;
 
 // ==============================================================================
@@ -2285,7 +2755,7 @@ begin
   end;
 
   NeedDoc := ProjectGetDocumentByFileName(Project,
-    'InteractiveHTMLBOM4Altium2.pas');
+    'AltiBOM.pas');
 
   ProjName := ExtractFileName(Project.DM_ProjectFullPath);
 
@@ -2309,7 +2779,7 @@ begin
         continue;
 
       OtherDoc := ProjectGetDocumentByFileName(WS.DM_Projects(i),
-        'InteractiveHTMLBOM4Altium2.pas');
+        'AltiBOM.pas');
       if OtherDoc <> nil then
         Result := OtherDoc;
       break;
@@ -2317,7 +2787,7 @@ begin
     else
     begin
       if CompareText(ExtractFileName(WS.DM_Projects(i).DM_ProjectFullPath),
-        'InteractiveHTMLBOM4Altium2.PrjScr') <> 0 then
+        'AltiBOM.PrjScr') <> 0 then
         continue;
 
       if pos('AppData\Local\Temp', WS.DM_Projects(i).DM_ProjectFullPath) > 0
@@ -2325,7 +2795,7 @@ begin
         continue;
 
       OtherDoc := ProjectGetDocumentByFileName(WS.DM_Projects(i),
-        'InteractiveHTMLBOM4Altium2.pas');
+        'AltiBOM.pas');
       if OtherDoc <> nil then
         Result := OtherDoc;
       break;
@@ -2392,7 +2862,7 @@ begin
   if ErrorCode = -1 then
     Error := 'Please enter path without trailing slash';
   if ErrorCode = -2 then
-    Error := 'Cant find InteractiveHTMLBOM4Altium2.pas in project please add it or use absolute path';
+    Error := 'Cant find AltiBOM.pas in project please add it or use absolute path';
 
   if Error = '' then
   begin
@@ -2454,6 +2924,7 @@ begin
     // Generate HTML file
     tmp := 'var altiumbom = ' + PickAndPlaceOutputGeneric
       (FormatIndex < 2) + ';';
+    SetStatus('Working, please wait... writing HTML');
     GenerateHTML(tmp);
   end
   else if FormatIndex = 1 then
@@ -2565,6 +3036,7 @@ Begin
   FormatCb.ItemIndex := FormatIndex;
   // FieldSeparatorCb.ItemIndex := FieldSeparatorIndex;
   DarkModeChk.Checked := DarkMode;
+  OpenOutputChk.Checked := OpenOutput;
   AddNetsChk.Checked := AddNets;
   AddTracksChk.Checked := AddTracks;
   Highlighting1PinChk.Checked := Highlighting1Pin;
@@ -2620,6 +3092,7 @@ Begin
   FormatIndex := 0;
   FieldSeparatorIndex := 0;
   DarkMode := False;
+  OpenOutput := False;
   AddNets := False;
   AddTracks := False;
   Highlighting1Pin := False;
@@ -2659,6 +3132,8 @@ Begin
     FieldSeparatorIndex := StrToInt(s);
   If GetState_Parameter(AParametersList, 'DarkMode', s) Then
     DarkMode := StringsEqual(s, 'True');
+  If GetState_Parameter(AParametersList, 'OpenOutput', s) Then
+    OpenOutput := StringsEqual(s, 'True');
   If GetState_Parameter(AParametersList, 'AddNets', s) Then
     AddNets := StringsEqual(s, 'True');
   If GetState_Parameter(AParametersList, 'AddTracks', s) Then
@@ -2696,6 +3171,7 @@ Begin
   FormatIndex := FormatCb.ItemIndex;
   // FieldSeparatorIndex := FieldSeparatorCb.ItemIndex;
   DarkMode := DarkModeChk.Checked;
+  OpenOutput := OpenOutputChk.Checked;
   AddNets := AddNetsChk.Checked;
   AddTracks := AddTracksChk.Checked;
   Highlighting1Pin := Highlighting1PinChk.Checked;
@@ -2732,6 +3208,7 @@ Begin
   Result := Result + '|' + 'FieldSeparatorIndex=' +
     IntToStr(FieldSeparatorIndex);
   Result := Result + '|' + 'DarkMode=' + BoolToStr(DarkMode, True);
+  Result := Result + '|' + 'OpenOutput=' + BoolToStr(OpenOutput, True);
   Result := Result + '|' + 'AddNets=' + BoolToStr(AddNets, True);
   Result := Result + '|' + 'AddTracks=' + BoolToStr(AddTracks, True);
   Result := Result + '|' + 'Highlighting1Pin=' +
@@ -2854,7 +3331,16 @@ procedure TMainFrm.OKBtnClick(Sender: TObject);
 Begin
   if EntryPoint = epRunGUI then
   begin
-    GenerateIBOM(0);
+    // Show that the script is busy: wait cursor, disabled buttons, status
+    OKBtn.Enabled := False;
+    CancelBtn.Enabled := False;
+    SetBusyCursor(True);
+    SetStatus('Working, please wait...');
+    try
+      GenerateIBOM(0);
+    finally
+      SetBusyCursor(False);
+    end;
   end;
   ModalResult := mrOK;
 end;
